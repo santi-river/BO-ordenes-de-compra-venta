@@ -1,6 +1,5 @@
 "use client"
 
-import { useState } from "react"
 import { useStore } from "@/lib/store"
 import { LISTING_STATUS_LABELS, SALE_STATUS_LABELS, type ListingStatus, type SaleStatus } from "@/lib/types"
 import { formatCurrency, formatDate } from "@/lib/utils"

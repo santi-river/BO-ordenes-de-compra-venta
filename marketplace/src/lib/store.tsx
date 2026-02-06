@@ -1,15 +1,20 @@
 "use client"
 
-import React, { createContext, useContext, useState, useCallback, type ReactNode } from "react"
+import React, { createContext, useContext, useState, useCallback, useRef, type ReactNode } from "react"
 import type {
   Listing,
   Sale,
   PurchaseOrder,
   ListingStatus,
-  SaleStatus,
   TokenType,
 } from "./types"
-import { TOKEN_PRICES } from "./types"
+import {
+  computePurchase,
+  updateListingStatus as updateListingStatusPure,
+  verifyOrderPayment,
+  deliverOrderTokens,
+  markSellerPaid,
+} from "./purchase-logic"
 
 interface StoreContextType {
   listings: Listing[]
@@ -103,19 +108,22 @@ const INITIAL_LISTINGS: Listing[] = [
   },
 ]
 
-let listingCounter = 6
-let saleCounter = 0
-let orderCounter = 0
-
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [listings, setListings] = useState<Listing[]>(INITIAL_LISTINGS)
   const [sales, setSales] = useState<Sale[]>([])
   const [orders, setOrders] = useState<PurchaseOrder[]>([])
 
+  const saleCounterRef = useRef(0)
+  const orderCounterRef = useRef(0)
+  const listingsRef = useRef(listings)
+  listingsRef.current = listings
+  const salesRef = useRef(sales)
+  salesRef.current = sales
+  const ordersRef = useRef(orders)
+  ordersRef.current = orders
+
   const updateListingStatus = useCallback((id: string, status: ListingStatus) => {
-    setListings((prev) =>
-      prev.map((l) => (l.id === id ? { ...l, status } : l))
-    )
+    setListings((prev) => updateListingStatusPure(prev, id, status))
   }, [])
 
   const approveListing = useCallback(
@@ -145,116 +153,42 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const purchaseTokens = useCallback(
     (tokenType: TokenType, quantity: number, comprador: string) => {
-      setListings((prevListings) => {
-        const activeListings = prevListings
-          .filter(
-            (l) =>
-              l.tokenType === tokenType &&
-              l.status === "ACTIVO" &&
-              l.quantity - l.quantitySold > 0
-          )
-          .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      orderCounterRef.current++
+      const orderId = `OC-${String(orderCounterRef.current).padStart(3, "0")}`
 
-        let remaining = quantity
-        const newSales: Sale[] = []
-        const updatedListings = [...prevListings]
-
-        orderCounter++
-        const orderId = `OC-${String(orderCounter).padStart(3, "0")}`
-
-        for (const listing of activeListings) {
-          if (remaining <= 0) break
-
-          const available = listing.quantity - listing.quantitySold
-          const take = Math.min(available, remaining)
-
-          saleCounter++
-          const saleId = `VTA-${String(saleCounter).padStart(3, "0")}`
-
-          newSales.push({
-            id: saleId,
-            orderId,
-            listingId: listing.id,
-            vendedor: listing.vendedor,
-            tokenType: tokenType,
-            quantity: take,
-            pricePerUnit: TOKEN_PRICES[tokenType],
-            subtotal: take * TOKEN_PRICES[tokenType],
-            status: "PENDIENTE_PAGO",
-            createdAt: new Date(),
-          })
-
-          const idx = updatedListings.findIndex((l) => l.id === listing.id)
-          const newSold = updatedListings[idx].quantitySold + take
-          updatedListings[idx] = {
-            ...updatedListings[idx],
-            quantitySold: newSold,
-            status: newSold >= updatedListings[idx].quantity ? "AGOTADO" : updatedListings[idx].status,
-          }
-
-          remaining -= take
+      const result = computePurchase(
+        listingsRef.current,
+        tokenType,
+        quantity,
+        comprador,
+        orderId,
+        () => {
+          saleCounterRef.current++
+          return `VTA-${String(saleCounterRef.current).padStart(3, "0")}`
         }
+      )
 
-        const totalPrice = newSales.reduce((sum, s) => sum + s.subtotal, 0)
-        const newOrder: PurchaseOrder = {
-          id: orderId,
-          tokenType,
-          comprador,
-          totalQuantity: quantity - remaining,
-          totalPrice,
-          paymentStatus: "PENDIENTE_PAGO",
-          deliveryStatus: "PENDIENTE",
-          createdAt: new Date(),
-          saleIds: newSales.map((s) => s.id),
-        }
-
-        setSales((prev) => [...prev, ...newSales])
-        setOrders((prev) => [...prev, newOrder])
-
-        return updatedListings
-      })
+      setListings(result.updatedListings)
+      setSales((prev) => [...prev, ...result.newSales])
+      setOrders((prev) => [...prev, result.newOrder])
     },
     []
   )
 
   const verifyPayment = useCallback((orderId: string) => {
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId ? { ...o, paymentStatus: "VERIFICADO" as const } : o
-      )
-    )
-    setSales((prev) =>
-      prev.map((s) =>
-        s.orderId === orderId && s.status === "PENDIENTE_PAGO"
-          ? { ...s, status: "PAGADO" as SaleStatus }
-          : s
-      )
-    )
+    const result = verifyOrderPayment(ordersRef.current, salesRef.current, orderId)
+    setOrders(result.orders)
+    setSales(result.sales)
   }, [])
 
   const deliverOrder = useCallback((orderId: string) => {
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId ? { ...o, deliveryStatus: "ENTREGADO" as const } : o
-      )
-    )
-    setSales((prev) =>
-      prev.map((s) =>
-        s.orderId === orderId && s.status === "PAGADO"
-          ? { ...s, status: "PENDIENTE_PAGO_VENDEDOR" as SaleStatus }
-          : s
-      )
-    )
+    const result = deliverOrderTokens(ordersRef.current, salesRef.current, orderId)
+    setOrders(result.orders)
+    setSales(result.sales)
   }, [])
 
   const paySeller = useCallback((saleId: string) => {
-    setSales((prev) =>
-      prev.map((s) =>
-        s.id === saleId && s.status === "PENDIENTE_PAGO_VENDEDOR"
-          ? { ...s, status: "COMPLETADO" as SaleStatus }
-          : s
-      )
-    )
+    setSales((prev) => markSellerPaid(prev, saleId))
   }, [])
 
   return (
